@@ -11,11 +11,40 @@ Query strings and end-to-end headers pass through. Host, framing, hop headers
 and reserved Ctxwire-Token and Ctxwire-Result are handled by the proxy.
 No trailers, upgrades, WebSockets, redirects followed internally or GET APIs.
 
-## Run
+## Download or build
 
-Build on each machine with Go 1.26.2 or compatible newer Go.
+Sign in to GitHub and open the successful **check** Actions run for the
+desired commit. Download the matching artifact for each machine. Use the
+same commit on both ends. Artifacts expire after 14 days.
+
+| System | Artifact |
+|---|---|
+| Apple Silicon | ctxwire-darwin-arm64 |
+| Intel Mac | ctxwire-darwin-amd64 |
+| Linux x86-64 | ctxwire-linux-amd64 |
+| Linux ARM64 | ctxwire-linux-arm64 |
+
+On Apple Silicon, from the directory containing the ZIP, run
+
+    unzip ctxwire-darwin-arm64.zip -d ctxwire-darwin-arm64
+    cd ctxwire-darwin-arm64
+    shasum -a 256 -c SHA256SUMS
+    file ctxwire
+    chmod +x ctxwire
+    ./ctxwire -h
+
+Expect all checks to pass and a Mach-O arm64 executable. On Linux use
+the corresponding ZIP and directory and `sha256sum -c SHA256SUMS`.
+ZIP downloads lose executable permissions. Checksums verify integrity
+within the bundle. These are CI builds without Apple Developer ID signing
+or notarization. If macOS blocks execution, build locally from the reviewed
+commit instead of disabling system protections.
+
+To build from source, use Go 1.26.2 or compatible newer Go.
 
     go build -o ctxwire .
+
+## Run
 
 Generate a shared random secret once with `openssl rand -hex 32`. Provision
 it privately as CTXWIRE_TOKEN on A and B. Keep it separate from model keys.
@@ -86,6 +115,55 @@ Run the same client command on A. Keep SSH running. Never expose plaintext
 ctxwire through frp directly. STCP access control alone is insufficient.
 The token authenticates A and SSH authenticates B and protects both
 directions, including URLs, headers, credentials and cache hints.
+
+## First test through frp
+
+Before connecting a real gateway, use this temporary Python 3 mock on B
+with an unused loopback port. It returns only a digest and a final event.
+Keep the client, server and SSH forward configured as above with B targeting
+the mock. Use a fresh test cache and a fresh client process.
+
+```sh
+python3 - <<'PYTHON'
+import hashlib, http.server, time
+class Mock(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(b"data: " + hashlib.sha256(body).hexdigest().encode() + b"\n\n")
+        self.wfile.flush()
+        time.sleep(1)
+        self.wfile.write(b"data: done\n\n")
+http.server.HTTPServer(("127.0.0.1", 9000), Mock).serve_forever()
+PYTHON
+```
+
+On A, send the same synthetic request twice.
+
+```sh
+python3 - <<'PYTHON'
+import hashlib, http.client, json, secrets
+body = json.dumps({"input": secrets.token_hex(131072), "stream": True}).encode()
+for attempt in range(2):
+    c = http.client.HTTPConnection("127.0.0.1", 8787, timeout=30)
+    c.request("POST", "/v1/responses", body, {"Content-Type": "application/json"})
+    r = c.getresponse()
+    assert r.status == 200
+    assert r.readline() == b"data: " + hashlib.sha256(body).hexdigest().encode() + b"\n"
+    print("digest matched", attempt + 1, flush=True)
+    assert r.read() == b"\ndata: done\n\n"
+    print("stream complete", flush=True)
+    c.close()
+PYTHON
+```
+
+Expect a roughly one-second gap between each digest and completion, a
+full frame then a smaller delta, and cache hits on B. Stop the mock and
+restart the server with the intended gateway and its own cache. This tests
+the actual relay and streaming path without sending a provider request.
 
 ## Built-in terminal dashboard
 
