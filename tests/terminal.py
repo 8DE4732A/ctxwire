@@ -23,6 +23,9 @@ release = threading.Event()
 
 class Gateway(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
+        if not self.path.startswith("/xxxxxxx/yyyyg/v1/messages?private="):
+            self.send_error(404)
+            return
         self.rfile.read(int(self.headers["Content-Length"]))
         self.send_response(200)
         self.end_headers()
@@ -82,7 +85,7 @@ with tempfile.TemporaryDirectory() as cache, http.server.HTTPServer(
 ) as gateway:
     threading.Thread(target=gateway.serve_forever, daemon=True).start()
     origin = "http://127.0.0.1:%d" % gateway.server_port
-    with terminal(*listen, "-mode", "server", "-cache", cache, "-target", origin) as server:
+    with terminal(*listen, "-mode", "server", "-cache", cache, "-target", origin + "/xxxxxxx/yyyyg/") as server:
         addr = address(server[2](b"Disk "))
         target = ["-target", "http://" + addr]
         with terminal(*listen, "-mode", "client", *target) as client:

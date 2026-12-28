@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const auth = "Ctxwire-Token"
@@ -30,10 +32,43 @@ type proxy struct {
 	known   map[string]bool
 }
 
-func newProxy(target, token string, disk *cache) *proxy {
+// parseTarget keeps Path and RawPath aligned without resolving relative URLs.
+func parseTarget(target string, server bool) (*url.URL, error) {
 	u, err := url.Parse(target)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" || u.Scheme != "https" && (u.Scheme != "http" || !net.ParseIP(u.Hostname()).IsLoopback()) {
-		log.Fatal("expected HTTPS origin or loopback HTTP origin")
+	if err != nil || u.Hostname() == "" || u.User != nil || strings.ContainsAny(target, "?#") || u.Opaque != "" {
+		return nil, invalid
+	}
+	if u.Scheme != "https" && (u.Scheme != "http" || !net.ParseIP(u.Hostname()).IsLoopback()) {
+		return nil, invalid
+	}
+	raw := u.EscapedPath()
+	lower := strings.ToLower(raw)
+	if !server && raw != "" && raw != "/" {
+		return nil, invalid
+	}
+	if strings.Contains(lower, "%2f") || strings.Contains(raw, "//") || strings.ContainsAny(u.Path, "\\%?#;") || !utf8.ValidString(u.Path) || strings.IndexFunc(u.Path, unicode.IsControl) >= 0 {
+		return nil, invalid
+	}
+	for _, part := range strings.Split(u.Path, "/") {
+		if part == "." || part == ".." {
+			return nil, invalid
+		}
+	}
+	u.Path = strings.TrimSuffix(u.Path, "/")
+	raw = strings.TrimSuffix(raw, "/")
+	// All supported routes supply /v1. Consume only a final version segment.
+	if strings.HasSuffix(u.Path, "/v1") {
+		u.Path = strings.TrimSuffix(u.Path, "/v1")
+		raw = raw[:strings.LastIndexByte(raw, '/')]
+	}
+	u.RawPath = raw
+	return u, nil
+}
+
+func newProxy(target, token string, disk *cache) *proxy {
+	u, err := parseTarget(target, disk != nil)
+	if err != nil {
+		log.Fatal("invalid -target: use HTTPS or numeric loopback HTTP, with a safe optional path prefix only in server mode and no credentials, query or fragment")
 	}
 	return &proxy{metrics: metrics{start: time.Now()}, target: u, token: token, disk: disk, slots: make(chan struct{}, 4), known: make(map[string]bool)}
 }
@@ -64,13 +99,16 @@ var transport = &http.Transport{
 }
 
 func (p *proxy) send(r *http.Request, h http.Header, b []byte) (*http.Response, error) {
-	u := *r.URL
-	u.Scheme = p.target.Scheme
-	u.Host = p.target.Host
+	// Only append an allowlisted literal route to the fixed target.
+	u := *p.target
+	u.Path += r.URL.Path
+	u.RawPath += r.URL.Path
 	req, err := http.NewRequestWithContext(r.Context(), "POST", u.String(), bytes.NewReader(b))
 	if err != nil {
 		return nil, err
 	}
+	req.URL.RawQuery = r.URL.RawQuery
+	req.URL.ForceQuery = r.URL.ForceQuery
 	req.Header = h.Clone()
 	req.GetBody = nil
 	if p.disk == nil {
@@ -103,7 +141,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := endpoint(r.URL.Path)
-	if path == "" {
+	if path == "" || r.URL.EscapedPath() != path {
 		w.WriteHeader(404)
 		return
 	}
@@ -215,7 +253,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func main() {
 	mode := flag.String("mode", "client", "client, server or tui")
 	listen := flag.String("listen", "", "numeric loopback address and port")
-	target := flag.String("target", "", "tunnel, gateway or TUI server origin")
+	target := flag.String("target", "", "server gateway base URL (optional prefix or trailing /v1), otherwise root tunnel or TUI origin")
 	dir := flag.String("cache", "", "server private plaintext disk directory (required)")
 	clientStats := flag.String("client-stats", "", "optional loopback client origin for tui")
 	show := flag.Bool("tui", interactiveTerminal(), "show local client/server dashboard (automatic on foreground terminals, -tui=false for logs)")

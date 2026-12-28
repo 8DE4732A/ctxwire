@@ -28,6 +28,8 @@ func TestProviderFidelity(t *testing.T) {
 			last := []byte(": synthetic end\n\n")
 			release := make(chan struct{})
 			var calls atomic.Int32
+			const prefix = "/xxxxxxx/team%20%2B%20one"
+			const query = "?repeat=a+b&repeat=%2f%2F&blank=&flag"
 			origin := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				n := calls.Add(1)
 				want := base
@@ -35,7 +37,7 @@ func TestProviderFidelity(t *testing.T) {
 					want = edited
 				}
 				got, e := io.ReadAll(r.Body)
-				if e != nil || !bytes.Equal(got, want) || r.URL.Path != tc.path {
+				if e != nil || !bytes.Equal(got, want) || r.RequestURI != prefix+tc.path+query || r.Header.Get("Authorization") != "synthetic" || r.Header.Get(auth) != "" {
 					t.Error("request changed")
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
@@ -52,9 +54,9 @@ func TestProviderFidelity(t *testing.T) {
 				w.Write(last)
 			}))
 			c := testCache(t, t.TempDir())
-			server := newProxy(origin, token, c)
+			server := newProxy(origin+prefix+"/v1/", token, c)
 			client := newProxy(serve(t, server), token, nil)
-			url := serve(t, client) + tc.path
+			url := serve(t, client) + tc.path + query
 			for i, mode := range []string{"full", "delta", "delta", "retry"} {
 				if mode == "retry" {
 					c.Lock()

@@ -73,8 +73,30 @@ For a single-machine check run the client on that machine as well.
 
 Set the OpenAI-compatible base URL to http://127.0.0.1:8787/v1 or the
 Anthropic base URL to http://127.0.0.1:8787 if the SDK adds /v1 itself.
-Continue supplying the gateway credentials as usual. The gateway origin
-must have no path prefix and use HTTPS or numeric loopback HTTP.
+Continue supplying the gateway credentials as usual.
+
+### Gateway base URL
+
+On B, set the server target to the fixed gateway base, omitting the endpoint.
+
+    ./ctxwire -mode server -target https://gateway.example/xxxxxxx/yyyyg -cache "$HOME/.ctxwire"
+
+A still sends `POST /v1/chat/completions`. B sends
+`POST /xxxxxxx/yyyyg/v1/chat/completions` with the original query string.
+The same prefix applies to `/v1/responses` and `/v1/messages`.
+
+One trailing slash is optional. If the last decoded segment is exactly
+`v1` (case-sensitive), it supplies the route version once. Thus `/team`,
+`/team/`, `/team/v1` and `/team/v1/` produce the same upstream paths.
+Other segments, including internal `v1`, `V1` and `v10`, remain in place.
+A full endpoint URL would duplicate the endpoint. Safe escapes such as
+`/team%20one` are preserved.
+
+Use HTTPS or numeric loopback HTTP. Target URLs cannot include credentials,
+queries, fragments, dot segments, repeated slashes, encoded separators,
+backslashes, control characters or decoded percent, semicolon, question
+mark or hash characters. Client tunnel and observer targets remain root-only.
+Send the three client routes literally, without percent-encoded aliases.
 
 ## Two machines with frp STCP
 
