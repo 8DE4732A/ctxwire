@@ -2,6 +2,7 @@ name: check
 on: [push, pull_request]
 permissions:
   contents: read
+  actions: read
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -20,6 +21,7 @@ jobs:
   package:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         platform: [darwin-arm64, darwin-amd64, linux-arm64, linux-amd64]
     steps:
@@ -30,15 +32,25 @@ jobs:
       - name: Build standalone executable
         run: bash tests/package.sh ${{ matrix.platform }} "$RUNNER_TEMP/bundle"
       - uses: actions/upload-artifact@v4
+        id: upload
         with:
           name: ctxwire-${{ matrix.platform }}
           path: ${{ runner.temp }}/bundle/
           retention-days: 14
           if-no-files-found: error
-      - uses: actions/download-artifact@v4
-        with:
-          name: ctxwire-${{ matrix.platform }}
-          path: ${{ runner.temp }}/verify
+      - name: Download by ID after artifact propagation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: |
+          archive="$RUNNER_TEMP/bundle.zip"
+          for delay in 0 2 4 8 16; do
+            sleep "$delay"
+            if gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$archive"; then
+              break
+            fi
+          done
+          unzip -q "$archive" -d "$RUNNER_TEMP/verify"
       - name: Verify downloaded package
         run: |
           cd "$RUNNER_TEMP/verify"
