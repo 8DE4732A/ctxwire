@@ -1,0 +1,126 @@
+"""Exercise a built ctxwire binary on a POSIX pseudo-terminal (Python 3)."""
+import http.client
+import http.server
+import os
+import pty
+import re
+import secrets
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+from contextlib import contextmanager
+
+binary = sys.argv[1]
+os.environ["CTXWIRE_TOKEN"] = secrets.token_hex(32)
+listen = ["-listen", "127.0.0.1:0"]
+release = threading.Event()
+
+
+class Gateway(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"first")
+        if self.path.endswith("hold"):
+            release.wait(5)
+        self.wfile.write(b"last")
+
+    def log_message(self, *args):
+        pass
+
+
+@contextmanager
+def terminal(*args):
+    master, slave = pty.openpty()
+    initial = termios.tcgetattr(slave)
+    proc = subprocess.Popen([binary, *args], stdin=slave, stdout=slave, stderr=slave)
+
+    def until(marker):
+        data = b""
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.2)[0]:
+                data += os.read(master, 8192)
+                assert b"private" not in data
+                assert os.environ["CTXWIRE_TOKEN"].encode() not in data
+                if marker in data:
+                    return data
+        raise AssertionError(marker)
+
+    try:
+        yield proc, master, until
+        assert proc.wait(timeout=5) == 0
+        assert termios.tcgetattr(slave) == initial
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+
+
+def address(screen):
+    return re.search(rb"127\.0\.0\.1:\d+", screen)[0].decode()
+
+
+def request(addr, query):
+    conn = http.client.HTTPConnection(addr, timeout=5)
+    conn.request("POST", "/v1/messages?private=" + query, b"private" * 1000)
+    response = conn.getresponse()
+    assert response.read(5) == b"first"
+    return response
+
+
+with tempfile.TemporaryDirectory() as cache, http.server.HTTPServer(
+    ("127.0.0.1", 0), Gateway
+) as gateway:
+    threading.Thread(target=gateway.serve_forever, daemon=True).start()
+    origin = "http://127.0.0.1:%d" % gateway.server_port
+    with terminal(*listen, "-mode", "server", "-cache", cache, "-target", origin) as server:
+        addr = address(server[2](b"Disk "))
+        target = ["-target", "http://" + addr]
+        with terminal(*listen, "-mode", "client", *target) as client:
+            client_addr = address(client[2](b"Tunnel:"))
+            assert request(client_addr, "test").read() == b"last"
+            for _, fd, until in (client, server):
+                os.write(fd, b"r")
+                until(b"/v1/messages")
+            if hasattr(termios, "tcsetwinsize"):
+                termios.tcsetwinsize(client[1], (18, 88))
+                os.write(client[1], b"r")
+                client[2](b"HTTP 200")
+            with terminal("-mode", "tui", *target) as attached:
+                attached[2](b"SERVER  LIVE")
+                os.write(attached[1], b"q")
+            streaming = request(client_addr, "hold")
+            os.write(client[1], b"q")
+            client[2](b"\x1b[?1049l")
+            assert client[0].poll() is None
+            release.set()
+            assert streaming.read() == b"last"
+        os.write(server[1], b"\x03")
+    gateway.shutdown()
+
+with terminal(*listen, "-tui") as ui:
+    ui[2](b"stops client")
+    ui[0].send_signal(signal.SIGTERM)
+with terminal(*listen, "-tui=false") as logs:
+    assert b"\x1b" not in logs[2](b"listening on")
+    logs[0].terminate()
+with subprocess.Popen([binary, *listen], stdin=subprocess.DEVNULL,
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as daemon:
+    assert select.select([daemon.stderr], [], [], 5)[0]
+    assert b"listening on" in daemon.stderr.readline()
+    daemon.terminate()
+    assert daemon.wait(timeout=5) == 0 and not daemon.stdout.read()
+for arg in ("-tui=true", "-tui=invalid"):
+    result = subprocess.run([binary, arg], stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=5)
+    assert result.returncode != 0 and b"tui" in result.stderr
+print("Terminal, stream drain, detach, signals and headless checks passed")

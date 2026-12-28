@@ -23,6 +23,8 @@ type cacheStats struct {
 }
 type snapshot struct {
 	Role        string
+	LastAttempt time.Time
+	LastHTTP    int
 	Uptime      int64
 	Active      int
 	Completed   uint64
@@ -58,6 +60,16 @@ func (p *proxy) stats(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(405)
 		return
 	}
+	s, ok := p.snapshot()
+	if !ok {
+		w.WriteHeader(503)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(s)
+}
+
+func (p *proxy) snapshot() (snapshot, bool) {
 	m := &p.metrics
 	m.Lock()
 	s := m.totals
@@ -70,14 +82,12 @@ func (p *proxy) stats(w http.ResponseWriter, r *http.Request) {
 		s.Role = "server"
 		// Never queue observers behind a batch of filesystem writes.
 		if !c.TryLock() {
-			w.WriteHeader(503)
-			return
+			return snapshot{}, false
 		}
 		s.Cache = &cacheStats{Used: c.total, Quota: c.limit, Blocks: len(c.index), Hits: c.hits, Misses: c.misses, Evictions: c.evictions}
 		c.Unlock()
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(s)
+	return s, true
 }
 
 func frameMode(frame []byte) string {

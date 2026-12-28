@@ -76,7 +76,17 @@ func (p *proxy) send(r *http.Request, h http.Header, b []byte) (*http.Response, 
 	if p.disk == nil {
 		req.Header.Set(auth, p.token)
 	}
-	return transport.RoundTrip(req)
+	res, err := transport.RoundTrip(req)
+	if p.disk == nil && r.Context().Err() == nil {
+		p.metrics.Lock()
+		p.metrics.totals.LastAttempt = time.Now()
+		p.metrics.totals.LastHTTP = 0
+		if res != nil {
+			p.metrics.totals.LastHTTP = res.StatusCode
+		}
+		p.metrics.Unlock()
+	}
+	return res, err
 }
 
 func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -208,8 +218,15 @@ func main() {
 	target := flag.String("target", "", "tunnel, gateway or TUI server origin")
 	dir := flag.String("cache", "", "server private plaintext disk directory (required)")
 	clientStats := flag.String("client-stats", "", "optional loopback client origin for tui")
+	show := flag.Bool("tui", interactiveTerminal(), "show local client/server dashboard (automatic on foreground terminals, -tui=false for logs)")
 	capacity := cacheSizeFlags(flag.CommandLine)
 	flag.Parse()
+	if flag.NArg() != 0 {
+		log.Fatal("unexpected argument, use -tui or -tui=false")
+	}
+	if *mode != "tui" && *show && !interactiveTerminal() {
+		log.Fatal("-tui requires a foreground terminal on stdin and stdout, use -tui=false for logs")
+	}
 	token := os.Getenv("CTXWIRE_TOKEN")
 	if len(token) < 32 || strings.TrimSpace(token) != token {
 		log.Fatal("set CTXWIRE_TOKEN to a long random printable secret")
@@ -256,6 +273,9 @@ func main() {
 	if err != nil || !net.ParseIP(host).IsLoopback() {
 		log.Fatal("loopback listen address required")
 	}
-	s := http.Server{Addr: *listen, Handler: newProxy(*target, token, disk), ReadTimeout: 5 * time.Minute, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 65536, ErrorLog: log.New(io.Discard, "", 0)}
-	log.Fatal(s.ListenAndServe())
+	p := newProxy(*target, token, disk)
+	s := http.Server{Addr: *listen, Handler: p, ReadTimeout: 5 * time.Minute, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 65536, ErrorLog: log.New(io.Discard, "", 0)}
+	if err := runProxy(&s, p, *mode, *show); err != nil {
+		log.Fatal(err)
+	}
 }

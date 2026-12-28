@@ -127,6 +127,15 @@ func (p panel) view(now time.Time, rows int) string {
 	verb := "received"
 	if p.role == "client" {
 		verb = "prepared"
+		if s.LastAttempt.IsZero() {
+			b.WriteString("Tunnel: no completed connection attempt yet\n")
+		} else {
+			status := "transport error"
+			if s.LastHTTP != 0 {
+				status = fmt.Sprintf("HTTP %d", s.LastHTTP)
+			}
+			fmt.Fprintf(&b, "Tunnel: last attempt %s at %s\n", status, s.LastAttempt.Local().Format("15:04:05"))
+		}
 	}
 	fmt.Fprintf(&b, "Raw %s  framed (%s) %s  saved %s\n", human(s.Raw), verb, human(s.Framed), savings(s.Raw, s.Framed))
 	b.WriteString("Start    Path                 HTTP  hdr ms  end ms     raw B   frame B mode\n")
@@ -151,8 +160,12 @@ func dashboard(server, client, token string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
+	return display(ctx, panels, token, nil, "")
+}
+
+func display(ctx context.Context, panels []panel, token string, local *proxy, addr string) error {
 	fd := int(os.Stdin.Fd())
-	interactive := term.IsTerminal(fd) && term.IsTerminal(int(os.Stdout.Fd()))
+	interactive := interactiveTerminal()
 	keys := make(chan byte, 1)
 	if interactive {
 		old, e := term.MakeRaw(fd)
@@ -170,11 +183,23 @@ func dashboard(server, client, token string) error {
 					return
 				}
 				keys <- k[0]
+				if k[0] == 'q' || k[0] == 'Q' || k[0] == 3 {
+					return
+				}
 			}
 		}()
 	}
 	updates := make(chan update, len(panels))
 	refresh := func() {
+		if local != nil {
+			s, ok := local.snapshot()
+			u := update{data: s}
+			if !ok {
+				u.problem = "cache busy"
+			}
+			panels[0].apply(u, time.Now())
+			return
+		}
 		for i, p := range panels {
 			if p.pending {
 				continue
@@ -192,7 +217,11 @@ func dashboard(server, client, token string) error {
 		}
 		rows := (height-4)/len(panels) - 6
 		var b strings.Builder
-		b.WriteString("CTXWIRE   request payloads only   |   r refresh   q quit\n\n")
+		if local != nil {
+			fmt.Fprintf(&b, "CTXWIRE   q / Ctrl+C stops %s   |   r refresh\nListening on %s   |   request payloads only\n\n", panels[0].role, addr)
+		} else {
+			b.WriteString("CTXWIRE   request payloads only   |   r refresh   q detach\n\n")
+		}
 		for _, p := range panels {
 			b.WriteString(p.view(time.Now(), rows))
 			b.WriteString("\n")
@@ -218,7 +247,7 @@ func dashboard(server, client, token string) error {
 		fmt.Print(screen.String())
 	}
 	refresh()
-	if interactive {
+	if interactive || local != nil {
 		draw()
 	}
 	tick := time.NewTicker(time.Second)
@@ -234,6 +263,7 @@ func dashboard(server, client, token string) error {
 				return nil
 			case 'r', 'R':
 				refresh()
+				draw()
 			}
 		case <-tick.C:
 			if interactive {

@@ -22,6 +22,10 @@ it privately as CTXWIRE_TOKEN on A and B. Keep it separate from model keys.
 Both listeners require numeric loopback addresses. Trust all local users on A,
 where the agent-facing listener is unauthenticated.
 
+In a foreground terminal the commands below start serving and show a local
+dashboard automatically. Press **q or Ctrl+C to stop that proxy**. Add
+`-tui=false` for plain startup logs instead.
+
 On B, opt into **plaintext persistent storage** on a private encrypted volume.
 Use a dedicated empty directory per instance, inaccessible to other users.
 Replace port 9000 with the existing gateway port.
@@ -83,7 +87,30 @@ ctxwire through frp directly. STCP access control alone is insufficient.
 The token authenticates A and SSH authenticates B and protects both
 directions, including URLs, headers, credentials and cache hints.
 
-## Read-only terminal dashboard
+## Built-in terminal dashboard
+
+The client shows active and recent requests, compression, prepared frame
+sizes and the time and outcome of the last tunnel attempt. An HTTP status
+means a response arrived, including gateway errors. The server shows
+received frames, disk usage, quota, blocks, hits, misses and evictions.
+LIVE refers to the local snapshot. The view reads memory once per second
+without network probes or stats requests. Press `r` to refresh immediately.
+The display adjusts to terminal size on refresh.
+
+With both stdin and stdout on a foreground terminal, `-tui` is on by
+default. Explicit `-tui` requires a terminal. Background jobs and redirected
+or non-terminal runs default to logs. For services and containers with an
+allocated terminal, disable the interface explicitly.
+
+    ./ctxwire -mode client -tui=false
+    ./ctxwire -mode server -target http://127.0.0.1:9000 -cache "$HOME/.ctxwire" -tui=false
+
+In the built-in view, **q or Ctrl+C shuts down the running proxy**.
+SIGTERM also requests shutdown in either mode. The proxy stops accepting
+connections and allows up to ten seconds for active requests to finish
+before closing remaining connections.
+
+### Optional separate observer
 
 Run the same binary in a separate terminal with the same CTXWIRE_TOKEN.
 On A, keep the SSH forward above running and optionally include the local
@@ -153,6 +180,8 @@ dispatch, cache lookups and request slots. Each process retains at most
 
     go test ./...
     go vet ./...
+    go build -o ctxwire .
+    python3 tests/terminal.py ./ctxwire
     go test -race ./...
     go test -run '^TestTraffic$' -count=1 -v
 

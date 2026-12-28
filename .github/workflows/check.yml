@@ -13,6 +13,10 @@ jobs:
       - run: go vet ./...
       - run: go test ./...
       - run: go test -race ./...
+      - name: Exercise interactive and headless startup
+        run: |
+          go build -o "$RUNNER_TEMP/ctxwire" .
+          python3 tests/terminal.py "$RUNNER_TEMP/ctxwire"
       - name: Cross compile
         run: |
           for os in linux darwin; do
