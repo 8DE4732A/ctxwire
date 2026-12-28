@@ -20,6 +20,7 @@ type item struct {
 	used time.Time
 }
 type cache struct {
+	hits, misses, evictions uint64
 	sync.Mutex
 	dir          string
 	limit, total int64
@@ -76,6 +77,7 @@ func (c *cache) prune() error {
 			return err
 		}
 		c.drop(e)
+		c.evictions++
 	}
 	return nil
 }
@@ -91,14 +93,17 @@ func (c *cache) get(ns, id digest) []byte {
 	name := key(ns, id)
 	e := c.index[name]
 	if e == nil || time.Since(e.Value.(item).used) >= ttl {
+		c.misses++
 		return nil
 	}
 	b, err := os.ReadFile(filepath.Join(c.dir, name))
 	if err != nil || sha256.Sum256(b) != id {
 		c.drop(e)
 		os.Remove(filepath.Join(c.dir, name))
+		c.misses++
 		return nil
 	}
+	c.hits++
 	return b
 }
 func (c *cache) save(ns digest, body []byte) bool {

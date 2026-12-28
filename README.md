@@ -83,6 +83,52 @@ ctxwire through frp directly. STCP access control alone is insufficient.
 The token authenticates A and SSH authenticates B and protects both
 directions, including URLs, headers, credentials and cache hints.
 
+## Read-only terminal dashboard
+
+Run the same binary in a separate terminal with the same CTXWIRE_TOKEN.
+On A, keep the SSH forward above running and optionally include the local
+client alongside B's server.
+
+    ./ctxwire -mode tui -target http://127.0.0.1:8788 -client-stats http://127.0.0.1:8787
+
+On B, inspect just the server. The same command works on A via SSH.
+
+    ./ctxwire -mode tui
+
+Use an ANSI terminal at least 80 columns wide and 24 lines tall. Press
+`r` to refresh or `q` / Ctrl+C to exit without stopping either proxy.
+Each panel polls independently every second with a two-second timeout.
+Failures (including HTTP 401 for a wrong token and 503 for a busy cache)
+or three seconds without a successful update mark old data STALE. The
+dashboard retries automatically. Redirecting output or using non-terminal
+input prints one snapshot and exits nonzero if any panel is unavailable.
+
+Both proxies serve authenticated `GET /_ctxwire/stats` using the existing
+Ctxwire-Token header. The dashboard accepts numeric loopback HTTP origins
+only. Never expose these endpoints publicly. The token grants access to
+process-wide metadata across all credential scopes. Polls bypass model
+dispatch, cache lookups and request slots. Each process retains at most
+32 completed rows in memory. No query, request header or body is recorded.
+
+* Uptime and counters start at process launch. Disk usage counts indexed
+  chunk payload bytes against quota, excluding filesystem overhead. Blocks
+  are indexed chunks. Hits and misses count reference lookups. Full frames
+  do not perform lookups. Evictions count removals by quota, age or entry cap.
+* Active counts occupied slots, including streams. Completed counts admitted
+  requests after their handler exits. Rows show local start time, path,
+  HTTP status selected, milliseconds to response headers and to handler
+  end (including streaming or cancellation). These times start at admission.
+  Header latency is not time to the first generated token.
+* Raw counts complete client bodies or verified server bodies. Framed counts
+  encoded request bytes prepared on A or complete frames received on B.
+  Client retry rows combine both frames. B records each attempt separately,
+  with zero raw bytes for a rejected frame. A failed transfer may appear
+  only on A. Modes are full Zstd, delta, retry or `-` if unknown.
+* Savings equal 1 − framed / raw across completed rows since startup,
+  including rows older than the display history. A dash means no raw bytes.
+  These are payload metrics only. They exclude response bytes, dashboard
+  traffic, headers, transport overhead and network retransmissions.
+
 ## Limits and privacy
 
 * One peer per process pair. Namespace includes token, target, Authorization,
@@ -100,7 +146,7 @@ directions, including URLs, headers, credentials and cache hints.
   and manifest buffers concurrently. Allow several hundred MiB for large
   concurrent requests. Prior bodies are never retained in a session dictionary.
   Compression and disk work may outweigh savings on short or cold requests.
-* No payload logging or metrics endpoint. Disable sensitive logging at the
+* No payload logging. Treat dashboard metadata as private. Disable sensitive logging at the
   gateway and intermediaries too. Agent or gateway retries are outside ctxwire.
 
 ## Reproduce

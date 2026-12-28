@@ -21,12 +21,13 @@ const auth = "Ctxwire-Token"
 const result = "Ctxwire-Result"
 
 type proxy struct {
-	target *url.URL
-	token  string
-	disk   *cache
-	slots  chan struct{}
-	mu     sync.RWMutex
-	known  map[string]bool
+	metrics metrics
+	target  *url.URL
+	token   string
+	disk    *cache
+	slots   chan struct{}
+	mu      sync.RWMutex
+	known   map[string]bool
 }
 
 func newProxy(target, token string, disk *cache) *proxy {
@@ -34,7 +35,7 @@ func newProxy(target, token string, disk *cache) *proxy {
 	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" || u.Scheme != "https" && (u.Scheme != "http" || !net.ParseIP(u.Hostname()).IsLoopback()) {
 		log.Fatal("expected HTTPS origin or loopback HTTP origin")
 	}
-	return &proxy{target: u, token: token, disk: disk, slots: make(chan struct{}, 4), known: make(map[string]bool)}
+	return &proxy{metrics: metrics{start: time.Now()}, target: u, token: token, disk: disk, slots: make(chan struct{}, 4), known: make(map[string]bool)}
 }
 
 func clean(src http.Header) http.Header {
@@ -79,17 +80,20 @@ func (p *proxy) send(r *http.Request, h http.Header, b []byte) (*http.Response, 
 }
 
 func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if p.disk != nil && subtle.ConstantTimeCompare([]byte(r.Header.Get(auth)), []byte(p.token)) != 1 {
+	if (p.disk != nil || r.URL.Path == statsPath) && subtle.ConstantTimeCompare([]byte(r.Header.Get(auth)), []byte(p.token)) != 1 {
 		w.WriteHeader(401)
+		return
+	}
+	if r.URL.Path == statsPath {
+		p.stats(w, r)
 		return
 	}
 	if r.Method != "POST" || r.URL.IsAbs() || r.URL.User != nil || r.URL.Opaque != "" {
 		w.WriteHeader(400)
 		return
 	}
-	switch r.URL.Path {
-	case "/v1/chat/completions", "/v1/responses", "/v1/messages":
-	default:
+	path := endpoint(r.URL.Path)
+	if path == "" {
 		w.WriteHeader(404)
 		return
 	}
@@ -100,13 +104,20 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(503)
 		return
 	}
+	row := requestRow{At: time.Now(), Path: path, Mode: "-"}
+	defer func() { p.metrics.finish(row) }()
+	respond := func(status int) {
+		row.Status = status
+		row.HeaderMS = time.Since(row.At).Milliseconds()
+		w.WriteHeader(status)
+	}
 	limit := maxBody
 	if p.disk != nil {
 		limit = maxFrame
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(limit)))
 	if err != nil {
-		w.WriteHeader(413)
+		respond(413)
 		return
 	}
 	h := clean(r.Header)
@@ -114,28 +125,37 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var res *http.Response
 	ack := false
 	if p.disk != nil {
+		row.Framed = int64(len(body))
+		row.Mode = frameMode(body)
 		body, err = unpack(body, func(id digest) []byte { return p.disk.get(ns, id) })
 		if err == missing {
 			w.Header().Set(result, "miss")
-			w.WriteHeader(409)
+			respond(409)
 			return
 		}
 		if err != nil {
-			w.WriteHeader(400)
+			respond(400)
 			return
 		}
+		row.Raw = int64(len(body))
 		ack = p.disk.save(ns, body)
 		res, err = p.send(r, h, body)
 	} else {
+		row.Raw = int64(len(body))
 		frame := pack(body, func(id digest) bool {
 			p.mu.RLock()
 			defer p.mu.RUnlock()
 			return p.known[key(ns, id)]
 		})
+		row.Mode = frameMode(frame)
+		row.Framed = int64(len(frame))
 		res, err = p.send(r, h, frame)
 		if err == nil && res.StatusCode == 409 && res.Header.Get(result) == "miss" && frame[36] == 1 {
 			res.Body.Close()
-			res, err = p.send(r, h, pack(body, nil))
+			frame = pack(body, nil)
+			row.Mode = "retry"
+			row.Framed += int64(len(frame))
+			res, err = p.send(r, h, frame)
 		}
 		if err == nil && res.Header.Get(result) == "stored" {
 			p.mu.Lock()
@@ -147,7 +167,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		w.WriteHeader(502)
+		respond(502)
 		return
 	}
 	defer res.Body.Close()
@@ -157,7 +177,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if ack {
 		w.Header().Set(result, "stored")
 	}
-	w.WriteHeader(res.StatusCode)
+	respond(res.StatusCode)
 	ctl := http.NewResponseController(w)
 	buf := make([]byte, 32768)
 	for {
@@ -183,10 +203,11 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
-	mode := flag.String("mode", "client", "client or server")
+	mode := flag.String("mode", "client", "client, server or tui")
 	listen := flag.String("listen", "", "numeric loopback address and port")
-	target := flag.String("target", "", "tunnel or gateway origin")
+	target := flag.String("target", "", "tunnel, gateway or TUI server origin")
 	dir := flag.String("cache", "", "server private plaintext disk directory (required)")
+	clientStats := flag.String("client-stats", "", "optional loopback client origin for tui")
 	capacity := cacheSizeFlags(flag.CommandLine)
 	flag.Parse()
 	token := os.Getenv("CTXWIRE_TOKEN")
@@ -196,6 +217,14 @@ func main() {
 	var disk *cache
 	port := "8787"
 	switch *mode {
+	case "tui":
+		if *target == "" {
+			*target = "http://127.0.0.1:8788"
+		}
+		if err := dashboard(*target, *clientStats, token); err != nil {
+			log.Fatal(err)
+		}
+		return
 	case "server":
 		port = "8788"
 		if *dir == "" {
