@@ -1,0 +1,232 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/json"
+	"flag"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+)
+
+const auth = "Ctxwire-Token"
+const result = "Ctxwire-Result"
+
+type proxy struct {
+	target *url.URL
+	token  string
+	disk   *cache
+	slots  chan struct{}
+	mu     sync.RWMutex
+	known  map[string]bool
+}
+
+func newProxy(target, token string, disk *cache) *proxy {
+	u, err := url.Parse(target)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" || u.Scheme != "https" && (u.Scheme != "http" || !net.ParseIP(u.Hostname()).IsLoopback()) {
+		log.Fatal("expected HTTPS origin or loopback HTTP origin")
+	}
+	return &proxy{target: u, token: token, disk: disk, slots: make(chan struct{}, 4), known: make(map[string]bool)}
+}
+
+func clean(src http.Header) http.Header {
+	h := src.Clone()
+	for _, s := range src.Values("Connection") {
+		for _, v := range strings.Split(s, ",") {
+			h.Del(strings.TrimSpace(v))
+		}
+	}
+	for _, k := range strings.Fields("Connection Proxy-Connection Proxy-Authenticate Proxy-Authorization Keep-Alive Te Trailer Transfer-Encoding Upgrade Expect Content-Length Ctxwire-Token Ctxwire-Result") {
+		h.Del(k)
+	}
+	return h
+}
+func (p *proxy) scope(h http.Header) digest {
+	b, _ := json.Marshal([]any{p.token, p.target.String(), h.Values("Authorization"), h.Values("X-Api-Key"), h.Values("Cookie"), h.Values("Openai-Organization"), h.Values("Openai-Project")})
+	return sha256.Sum256(b)
+}
+
+// One fresh HTTP/1 connection per dispatch. No redirects or automatic replay.
+var transport = &http.Transport{
+	DialContext:       (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+	DisableKeepAlives: true, DisableCompression: true,
+	TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 5 * time.Minute,
+	MaxResponseHeaderBytes: 128 << 10,
+}
+
+func (p *proxy) send(r *http.Request, h http.Header, b []byte) (*http.Response, error) {
+	u := *r.URL
+	u.Scheme = p.target.Scheme
+	u.Host = p.target.Host
+	req, err := http.NewRequestWithContext(r.Context(), "POST", u.String(), bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header = h.Clone()
+	req.GetBody = nil
+	if p.disk == nil {
+		req.Header.Set(auth, p.token)
+	}
+	return transport.RoundTrip(req)
+}
+
+func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if p.disk != nil && subtle.ConstantTimeCompare([]byte(r.Header.Get(auth)), []byte(p.token)) != 1 {
+		w.WriteHeader(401)
+		return
+	}
+	if r.Method != "POST" || r.URL.IsAbs() || r.URL.User != nil || r.URL.Opaque != "" {
+		w.WriteHeader(400)
+		return
+	}
+	switch r.URL.Path {
+	case "/v1/chat/completions", "/v1/responses", "/v1/messages":
+	default:
+		w.WriteHeader(404)
+		return
+	}
+	select {
+	case p.slots <- struct{}{}:
+		defer func() { <-p.slots }()
+	default:
+		w.WriteHeader(503)
+		return
+	}
+	limit := maxBody
+	if p.disk != nil {
+		limit = maxFrame
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(limit)))
+	if err != nil {
+		w.WriteHeader(413)
+		return
+	}
+	h := clean(r.Header)
+	ns := p.scope(h)
+	var res *http.Response
+	ack := false
+	if p.disk != nil {
+		body, err = unpack(body, func(id digest) []byte { return p.disk.get(ns, id) })
+		if err == missing {
+			w.Header().Set(result, "miss")
+			w.WriteHeader(409)
+			return
+		}
+		if err != nil {
+			w.WriteHeader(400)
+			return
+		}
+		ack = p.disk.save(ns, body)
+		res, err = p.send(r, h, body)
+	} else {
+		frame := pack(body, func(id digest) bool {
+			p.mu.RLock()
+			defer p.mu.RUnlock()
+			return p.known[key(ns, id)]
+		})
+		res, err = p.send(r, h, frame)
+		if err == nil && res.StatusCode == 409 && res.Header.Get(result) == "miss" && frame[36] == 1 {
+			res.Body.Close()
+			res, err = p.send(r, h, pack(body, nil))
+		}
+		if err == nil && res.Header.Get(result) == "stored" {
+			p.mu.Lock()
+			if len(p.known) > 60000 {
+				clear(p.known)
+			}
+			chunks(body, func(id digest, _ []byte) { p.known[key(ns, id)] = true })
+			p.mu.Unlock()
+		}
+	}
+	if err != nil {
+		w.WriteHeader(502)
+		return
+	}
+	defer res.Body.Close()
+	for k, v := range clean(res.Header) {
+		w.Header()[k] = v
+	}
+	if ack {
+		w.Header().Set(result, "stored")
+	}
+	w.WriteHeader(res.StatusCode)
+	ctl := http.NewResponseController(w)
+	buf := make([]byte, 32768)
+	for {
+		ctl.SetWriteDeadline(time.Now().Add(time.Minute))
+		if ctl.Flush() != nil {
+			return
+		}
+		ctl.SetWriteDeadline(time.Time{})
+		n, e := res.Body.Read(buf)
+		ctl.SetWriteDeadline(time.Now().Add(time.Minute))
+		if n > 0 {
+			if _, err = w.Write(buf[:n]); err != nil {
+				return
+			}
+		}
+		if e == io.EOF {
+			return
+		}
+		if e != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}
+}
+
+func main() {
+	mode := flag.String("mode", "client", "client or server")
+	listen := flag.String("listen", "", "numeric loopback address and port")
+	target := flag.String("target", "", "tunnel or gateway origin")
+	dir := flag.String("cache", "", "server private plaintext disk directory (required)")
+	capacity := flag.Int64("bytes", 1<<30, "maximum cached payload bytes")
+	flag.Parse()
+	token := os.Getenv("CTXWIRE_TOKEN")
+	if len(token) < 32 || strings.TrimSpace(token) != token {
+		log.Fatal("set CTXWIRE_TOKEN to a long random printable secret")
+	}
+	var disk *cache
+	port := "8787"
+	switch *mode {
+	case "server":
+		port = "8788"
+		if *dir == "" || *capacity < maxChunk {
+			log.Fatal("specify -cache and at least 65536 bytes")
+		}
+		var err error
+		disk, err = openCache(*dir, *capacity)
+		if err != nil {
+			log.Fatal("cannot open private cache")
+		}
+		go func() {
+			for range time.Tick(time.Minute) {
+				disk.Lock()
+				disk.prune()
+				disk.Unlock()
+			}
+		}()
+	case "client":
+		if *target == "" {
+			*target = "http://127.0.0.1:8788"
+		}
+	default:
+		log.Fatal("unknown mode")
+	}
+	if *listen == "" {
+		*listen = "127.0.0.1:" + port
+	}
+	host, _, err := net.SplitHostPort(*listen)
+	if err != nil || !net.ParseIP(host).IsLoopback() {
+		log.Fatal("loopback listen address required")
+	}
+	s := http.Server{Addr: *listen, Handler: newProxy(*target, token, disk), ReadTimeout: 5 * time.Minute, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 65536, ErrorLog: log.New(io.Discard, "", 0)}
+	log.Fatal(s.ListenAndServe())
+}
