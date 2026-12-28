@@ -187,7 +187,7 @@ func main() {
 	listen := flag.String("listen", "", "numeric loopback address and port")
 	target := flag.String("target", "", "tunnel or gateway origin")
 	dir := flag.String("cache", "", "server private plaintext disk directory (required)")
-	capacity := flag.Int64("bytes", 1<<30, "maximum cached payload bytes")
+	capacity := cacheSizeFlags(flag.CommandLine)
 	flag.Parse()
 	token := os.Getenv("CTXWIRE_TOKEN")
 	if len(token) < 32 || strings.TrimSpace(token) != token {
@@ -198,8 +198,8 @@ func main() {
 	switch *mode {
 	case "server":
 		port = "8788"
-		if *dir == "" || *capacity < maxChunk {
-			log.Fatal("specify -cache and at least 65536 bytes")
+		if *dir == "" {
+			log.Fatal("specify -cache for server mode")
 		}
 		var err error
 		disk, err = openCache(*dir, *capacity)

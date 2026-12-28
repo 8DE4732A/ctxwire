@@ -26,7 +26,13 @@ On B, opt into **plaintext persistent storage** on a private encrypted volume.
 Use a dedicated empty directory per instance, inaccessible to other users.
 Replace port 9000 with the existing gateway port.
 
-    ./ctxwire -mode server -target http://127.0.0.1:9000 -cache "$HOME/.ctxwire" -bytes 1073741824
+    ./ctxwire -mode server -target http://127.0.0.1:9000 -cache "$HOME/.ctxwire" -cache-size 1G
+
+The server cache defaults to `1G`. Use a whole number with a case-insensitive
+binary suffix (`K`, `M`, `G`, `T` or `KiB`, `MiB`, `GiB`, `TiB`) or plain
+decimal digits for bytes. For example, `1G`, `1024M` and `1GiB` are equivalent.
+The minimum is `64K` (65536 bytes). The deprecated `-bytes` flag still accepts
+its original integer byte count. Specify only one size flag, once.
 
 For a single-machine check run the client on that machine as well.
 
