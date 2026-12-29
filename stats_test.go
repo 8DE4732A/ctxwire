@@ -164,9 +164,7 @@ func TestPollLimits(t *testing.T) {
 func TestCacheCounters(t *testing.T) {
 	c := testCache(t, t.TempDir())
 	c.limit = maxChunk
-	if !c.save(digest{}, synthetic(5)[:maxChunk*3]) {
-		t.Fatal("save")
-	}
+	c.save(digest{}, synthetic(5)[:maxChunk*3])
 	c.get(digest{}, digest{})
 	if c.evictions == 0 || c.misses != 1 || c.hits != 0 || c.total > maxChunk {
 		t.Fatal("cache counters")

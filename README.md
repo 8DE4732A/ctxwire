@@ -13,6 +13,24 @@ No trailers, upgrades, WebSockets, redirects followed internally or GET APIs.
 
 ## Download or build
 
+Download the matching versioned tarball and SHA256SUMS from
+[GitHub Releases](https://github.com/8DE4732A/ctxwire/releases).
+Use the same version on both machines. For Apple Silicon with v0.1.0
+
+    grep '  ctxwire-v0.1.0-darwin-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
+    mkdir ctxwire-v0.1.0
+    tar -xzf ctxwire-v0.1.0-darwin-arm64.tar.gz -C ctxwire-v0.1.0
+    cd ctxwire-v0.1.0
+    shasum -a 256 -c SHA256SUMS
+    ./ctxwire -h
+
+Substitute the matching platform below for other systems. The archives
+include the executable, README, MIT license and internal checksums.
+These experimental builds do not guarantee compatibility with a particular
+provider or SDK. The proxy preserves bytes and does not convert protocols.
+
+### Development builds
+
 Sign in to GitHub and open the successful **check** Actions run for the
 desired commit. Download the matching artifact for each machine. Use the
 same commit on both ends. Artifacts expire after 14 days.

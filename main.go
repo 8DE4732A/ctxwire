@@ -262,6 +262,10 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		res, err = p.send(r, h, frame)
 		if err == nil && res.StatusCode == 409 && res.Header.Get(result) == "miss" && frame[36] == 1 {
 			res.Body.Close()
+			// Drop stale references even if the full retry cannot be cached.
+			p.mu.Lock()
+			chunks(body, func(id digest, _ []byte) { delete(p.known, key(ns, id)) })
+			p.mu.Unlock()
 			frame = pack(body, nil)
 			row.Mode = "retry"
 			row.Framed += int64(len(frame))

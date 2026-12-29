@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -96,7 +97,12 @@ func (c *cache) get(ns, id digest) []byte {
 		c.misses++
 		return nil
 	}
-	b, err := os.ReadFile(filepath.Join(c.dir, name))
+	var b []byte
+	f, err := os.Open(filepath.Join(c.dir, name))
+	if err == nil {
+		b, err = io.ReadAll(io.LimitReader(f, maxChunk+1))
+		f.Close()
+	}
 	if err != nil || sha256.Sum256(b) != id {
 		c.drop(e)
 		os.Remove(filepath.Join(c.dir, name))
@@ -110,11 +116,13 @@ func (c *cache) save(ns digest, body []byte) bool {
 	c.Lock()
 	defer c.Unlock()
 	ok := c.prune() == nil
+	var names []string
 	chunks(body, func(id digest, b []byte) {
 		if !ok {
 			return
 		}
 		name := key(ns, id)
+		names = append(names, name)
 		path := filepath.Join(c.dir, name)
 		now := time.Now()
 		v := item{name, int64(len(b)), now}
@@ -140,5 +148,11 @@ func (c *cache) save(ns digest, body []byte) bool {
 		c.add(v)
 		ok = c.prune() == nil
 	})
+	// The tail of a large write may already have evicted its first chunks.
+	for _, name := range names {
+		if c.index[name] == nil {
+			return false
+		}
+	}
 	return ok
 }
