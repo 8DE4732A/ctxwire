@@ -16,7 +16,7 @@ import time
 from contextlib import contextmanager
 
 binary = sys.argv[1]
-os.environ["CTXWIRE_TOKEN"] = secrets.token_hex(32)
+secret = secrets.token_hex(32)
 listen = ["-listen", "127.0.0.1:0"]
 release = threading.Event()
 
@@ -51,7 +51,7 @@ def terminal(*args):
             if select.select([master], [], [], 0.2)[0]:
                 data += os.read(master, 8192)
                 assert b"private" not in data
-                assert os.environ["CTXWIRE_TOKEN"].encode() not in data
+                assert secret.encode() not in data
                 if marker in data:
                     return data
         raise AssertionError(marker)
@@ -80,48 +80,72 @@ def request(addr, query):
     return response
 
 
-with tempfile.TemporaryDirectory() as cache, http.server.HTTPServer(
-    ("127.0.0.1", 0), Gateway
-) as gateway:
-    threading.Thread(target=gateway.serve_forever, daemon=True).start()
-    origin = "http://127.0.0.1:%d" % gateway.server_port
-    with terminal(*listen, "-mode", "server", "-cache", cache, "-target", origin + "/xxxxxxx/yyyyg/") as server:
-        addr = address(server[2](b"Disk "))
-        target = ["-target", "http://" + addr]
-        with terminal(*listen, "-mode", "client", *target) as client:
-            client_addr = address(client[2](b"Tunnel:"))
-            assert request(client_addr, "test").read() == b"last"
-            for _, fd, until in (client, server):
-                os.write(fd, b"r")
-                until(b"/v1/messages")
-            if hasattr(termios, "tcsetwinsize"):
-                termios.tcsetwinsize(client[1], (18, 88))
-                os.write(client[1], b"r")
-                client[2](b"HTTP 200")
-            with terminal("-mode", "tui", *target) as attached:
-                attached[2](b"SERVER  LIVE")
-                os.write(attached[1], b"q")
-            streaming = request(client_addr, "hold")
-            os.write(client[1], b"q")
-            client[2](b"\x1b[?1049l")
-            assert client[0].poll() is None
-            release.set()
-            assert streaming.read() == b"last"
-        os.write(server[1], b"\x03")
-    gateway.shutdown()
+for setting in (None, "", secret):
+    if setting is None:
+        os.environ.pop("CTXWIRE_TOKEN", None)
+    else:
+        os.environ["CTXWIRE_TOKEN"] = setting
+    status = b"token on" if setting else b"token off"
+    release.clear()
+    with tempfile.TemporaryDirectory() as cache, http.server.HTTPServer(
+        ("127.0.0.1", 0), Gateway
+    ) as gateway:
+        threading.Thread(target=gateway.serve_forever, daemon=True).start()
+        origin = "http://127.0.0.1:%d" % gateway.server_port
+        with terminal(*listen, "-mode", "server", "-cache", cache, "-target", origin + "/xxxxxxx/yyyyg/") as server:
+            screen = server[2](b"Disk ")
+            assert status in screen
+            addr = address(screen)
+            target = ["-target", "http://" + addr]
+            with terminal(*listen, "-mode", "client", *target) as client:
+                screen = client[2](b"Tunnel:")
+                assert status in screen
+                client_addr = address(screen)
+                assert request(client_addr, "test").read() == b"last"
+                for _, fd, until in (client, server):
+                    os.write(fd, b"r")
+                    until(b"/v1/messages")
+                if hasattr(termios, "tcsetwinsize"):
+                    termios.tcsetwinsize(client[1], (18, 88))
+                    os.write(client[1], b"r")
+                    client[2](b"HTTP 200")
+                with terminal("-mode", "tui", *target) as attached:
+                    assert status in attached[2](b"SERVER  LIVE")
+                    os.write(attached[1], b"q")
+                streaming = request(client_addr, "hold")
+                os.write(client[1], b"q")
+                client[2](b"\x1b[?1049l")
+                assert client[0].poll() is None
+                release.set()
+                assert streaming.read() == b"last"
+            os.write(server[1], b"\x03")
+        gateway.shutdown()
 
-with terminal(*listen, "-tui") as ui:
-    ui[2](b"stops client")
-    ui[0].send_signal(signal.SIGTERM)
-with terminal(*listen, "-tui=false") as logs:
-    assert b"\x1b" not in logs[2](b"listening on")
-    logs[0].terminate()
-with subprocess.Popen([binary, *listen], stdin=subprocess.DEVNULL,
-                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as daemon:
-    assert select.select([daemon.stderr], [], [], 5)[0]
-    assert b"listening on" in daemon.stderr.readline()
-    daemon.terminate()
-    assert daemon.wait(timeout=5) == 0 and not daemon.stdout.read()
+    with terminal(*listen, "-tui") as ui:
+        ui[2](b"stops client")
+        ui[0].send_signal(signal.SIGTERM)
+    with terminal(*listen, "-tui=false") as logs:
+        assert b"\x1b" not in logs[2](b"listening on")
+        logs[0].terminate()
+    with subprocess.Popen([binary, *listen], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as daemon:
+        assert select.select([daemon.stderr], [], [], 5)[0]
+        line = daemon.stderr.readline()
+        assert status in line and b"listening on" in line and secret.encode() not in line
+        daemon.terminate()
+        assert daemon.wait(timeout=5) == 0 and not daemon.stdout.read()
+
+for mode in ("client", "server", "tui"):
+    for invalid in ("short", " " * 40, secret + " bad"):
+        result = subprocess.run([binary, "-mode", mode], capture_output=True, timeout=5,
+                                env=dict(os.environ, CTXWIRE_TOKEN=invalid))
+        assert result.returncode and b"CTXWIRE_TOKEN" in result.stderr
+        assert invalid.encode() not in result.stderr
+for args in (["-listen", "0.0.0.0:0"], ["-listen", "localhost:0"],
+             ["-target", "https://example.com"], ["-mode", "tui", "-target", "http://example.com"]):
+    result = subprocess.run([binary, *args], capture_output=True, timeout=5,
+                            env=dict(os.environ, CTXWIRE_TOKEN=""))
+    assert result.returncode and b"loopback" in result.stderr
 for arg in ("-tui=true", "-tui=invalid"):
     result = subprocess.run([binary, arg], stdin=subprocess.DEVNULL,
                             capture_output=True, timeout=5)

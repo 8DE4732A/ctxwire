@@ -42,7 +42,9 @@ func poll(ctx context.Context, origin, role, token string) (snapshot, string) {
 	if e != nil {
 		return snapshot{}, "invalid origin"
 	}
-	req.Header.Set(auth, token)
+	if token != "" {
+		req.Header.Set(auth, token)
+	}
 	// RoundTrip cannot follow redirects to a different host with the token.
 	res, e := transport.RoundTrip(req)
 	if e != nil {
@@ -218,9 +220,9 @@ func display(ctx context.Context, panels []panel, token string, local *proxy, ad
 		rows := (height-4)/len(panels) - 6
 		var b strings.Builder
 		if local != nil {
-			fmt.Fprintf(&b, "CTXWIRE   q / Ctrl+C stops %s   |   r refresh\nListening on %s   |   request payloads only\n\n", panels[0].role, addr)
+			fmt.Fprintf(&b, "CTXWIRE   q / Ctrl+C stops %s   |   r refresh\nListening on %s | %s | request payloads only\n\n", panels[0].role, addr, authStatus(token))
 		} else {
-			b.WriteString("CTXWIRE   request payloads only   |   r refresh   q detach\n\n")
+			fmt.Fprintf(&b, "CTXWIRE   %s | request payloads only | r refresh   q detach\n\n", authStatus(token))
 		}
 		for _, p := range panels {
 			b.WriteString(p.view(time.Now(), rows))

@@ -22,6 +22,37 @@ import (
 const auth = "Ctxwire-Token"
 const result = "Ctxwire-Result"
 
+func validToken(token string) bool {
+	if token == "" {
+		return true
+	}
+	if len(token) < 32 {
+		return false
+	}
+	for _, c := range token {
+		if c < '!' || c > '~' {
+			return false
+		}
+	}
+	return true
+}
+
+func authStatus(token string) string {
+	if token == "" {
+		return "token off"
+	}
+	return "token on"
+}
+
+// Reject mixed modes and ambiguous duplicate headers in both directions.
+func authorized(h http.Header, token string) bool {
+	values := h.Values(auth)
+	if token == "" {
+		return len(values) == 0
+	}
+	return len(values) == 1 && subtle.ConstantTimeCompare([]byte(values[0]), []byte(token)) == 1
+}
+
 type proxy struct {
 	metrics metrics
 	target  *url.URL
@@ -70,6 +101,9 @@ func newProxy(target, token string, disk *cache) *proxy {
 	if err != nil {
 		log.Fatal("invalid -target: use HTTPS or numeric loopback HTTP, with a safe optional path prefix only in server mode and no credentials, query or fragment")
 	}
+	if disk == nil && token == "" && !net.ParseIP(u.Hostname()).IsLoopback() {
+		log.Fatal("without CTXWIRE_TOKEN the client requires a numeric loopback tunnel target")
+	}
 	return &proxy{metrics: metrics{start: time.Now()}, target: u, token: token, disk: disk, slots: make(chan struct{}, 4), known: make(map[string]bool)}
 }
 
@@ -111,7 +145,7 @@ func (p *proxy) send(r *http.Request, h http.Header, b []byte) (*http.Response, 
 	req.URL.ForceQuery = r.URL.ForceQuery
 	req.Header = h.Clone()
 	req.GetBody = nil
-	if p.disk == nil {
+	if p.disk == nil && p.token != "" {
 		req.Header.Set(auth, p.token)
 	}
 	res, err := transport.RoundTrip(req)
@@ -128,7 +162,7 @@ func (p *proxy) send(r *http.Request, h http.Header, b []byte) (*http.Response, 
 }
 
 func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if (p.disk != nil || r.URL.Path == statsPath) && subtle.ConstantTimeCompare([]byte(r.Header.Get(auth)), []byte(p.token)) != 1 {
+	if (p.disk != nil || r.URL.Path == statsPath) && !authorized(r.Header, p.token) {
 		w.WriteHeader(401)
 		return
 	}
@@ -266,8 +300,8 @@ func main() {
 		log.Fatal("-tui requires a foreground terminal on stdin and stdout, use -tui=false for logs")
 	}
 	token := os.Getenv("CTXWIRE_TOKEN")
-	if len(token) < 32 || strings.TrimSpace(token) != token {
-		log.Fatal("set CTXWIRE_TOKEN to a long random printable secret")
+	if !validToken(token) {
+		log.Fatal("CTXWIRE_TOKEN must be empty or at least 32 printable ASCII characters without whitespace")
 	}
 	var disk *cache
 	port := "8787"

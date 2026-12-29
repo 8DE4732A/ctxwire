@@ -40,9 +40,9 @@ func runProxy(s *http.Server, p *proxy, role string, show bool) error {
 	}()
 	var uiErr error
 	if show {
-		uiErr = display(ctx, []panel{{role: role}}, "", p, addr)
+		uiErr = display(ctx, []panel{{role: role}}, p.token, p, addr)
 	} else {
-		log.Printf("ctxwire %s listening on %s", role, addr)
+		log.Printf("ctxwire %s listening on %s (%s)", role, addr, authStatus(p.token))
 		<-ctx.Done()
 	}
 	// Restore the terminal before waiting for open streams.

@@ -46,10 +46,17 @@ To build from source, use Go 1.26.2 or compatible newer Go.
 
 ## Run
 
-Generate a shared random secret once with `openssl rand -hex 32`. Provision
-it privately as CTXWIRE_TOKEN on A and B. Keep it separate from model keys.
-Both listeners require numeric loopback addresses. Trust all local users on A,
-where the agent-facing listener is unauthenticated.
+For a trusted local setup, leave `CTXWIRE_TOKEN` unset or empty on both
+machines and run the commands below. All listeners require numeric loopback
+addresses. With **token off**, the client also requires a numeric loopback
+tunnel target. Any local process with access to the listener can inspect
+statistics or submit requests. Trust local users on both machines and
+restrict access to forwarded ports. Between machines use a private,
+authenticated, encrypted tunnel such as the SSH forward below.
+
+The optional token protects the server tunnel and both statistics endpoints.
+The agent-facing client API remains unauthenticated. Keep supplying your
+existing gateway credentials to the agent in either mode.
 
 In a foreground terminal the commands below start serving and show a local
 dashboard automatically. Press **q or Ctrl+C to stop that proxy**. Add
@@ -74,6 +81,25 @@ For a single-machine check run the client on that machine as well.
 Set the OpenAI-compatible base URL to http://127.0.0.1:8787/v1 or the
 Anthropic base URL to http://127.0.0.1:8787 if the SDK adds /v1 itself.
 Continue supplying the gateway credentials as usual.
+
+### Optional shared token
+
+For additional access control, generate one random secret with
+`openssl rand -hex 32`. Provision the same value privately as
+`CTXWIRE_TOKEN` on A, B and any separate observer before starting them.
+Use a secret manager or read it without echoing it in Bash.
+
+    read -rs -p 'Shared ctxwire token: ' CTXWIRE_TOKEN
+    echo
+    export CTXWIRE_TOKEN
+
+Check for **token on** in startup logs or the dashboard. An empty value
+disables the token. A nonempty value must contain at least 32 printable
+ASCII characters without whitespace. Invalid settings stop startup.
+Wrong or mixed settings return HTTP 401 with no unauthenticated fallback.
+Changing the token or switching modes changes the cache namespace and can
+cause cold requests. Old chunks remain subject to expiry and eviction.
+The token does not encrypt traffic or protect a machine from its own users.
 
 ### Gateway base URL
 
@@ -135,8 +161,9 @@ On A with the verified host key installed for [127.0.0.1]:6022
 
 Run the same client command on A. Keep SSH running. Never expose plaintext
 ctxwire through frp directly. STCP access control alone is insufficient.
-The token authenticates A and SSH authenticates B and protects both
-directions, including URLs, headers, credentials and cache hints.
+STCP alone does not provide end-to-end confidentiality. Use SSH key
+authentication and verified host keys in both token modes to protect URLs,
+headers, credentials and cache hints in transit.
 
 ## First test through frp
 
@@ -212,7 +239,7 @@ before closing remaining connections.
 
 ### Optional separate observer
 
-Run the same binary in a separate terminal with the same CTXWIRE_TOKEN.
+Run the same binary in a separate terminal with the same token setting (unset by default).
 On A, keep the SSH forward above running and optionally include the local
 client alongside B's server.
 
@@ -230,10 +257,11 @@ or three seconds without a successful update mark old data STALE. The
 dashboard retries automatically. Redirecting output or using non-terminal
 input prints one snapshot and exits nonzero if any panel is unavailable.
 
-Both proxies serve authenticated `GET /_ctxwire/stats` using the existing
-Ctxwire-Token header. The dashboard accepts numeric loopback HTTP origins
-only. Never expose these endpoints publicly. The token grants access to
-process-wide metadata across all credential scopes. Polls bypass model
+Both proxies serve `GET /_ctxwire/stats`. With a configured token, send
+exactly one matching Ctxwire-Token header. Otherwise omit it entirely.
+The dashboard accepts numeric loopback HTTP origins only. Never expose
+these endpoints publicly. Statistics contain process-wide metadata
+across all credential scopes. Polls bypass model
 dispatch, cache lookups and request slots. Each process retains at most
 32 completed rows in memory. No query, request header or body is recorded.
 
