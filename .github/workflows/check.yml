@@ -1,0 +1,139 @@
+name: check
+on:
+  push:
+    branches: ['**']
+    tags: ['v*.*.*']
+  pull_request:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go test -race ./...
+      - name: Exercise interactive and headless startup
+        run: |
+          go build -o "$RUNNER_TEMP/ctxwire" .
+          python3 tests/terminal.py "$RUNNER_TEMP/ctxwire"
+  package:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [darwin-arm64, darwin-amd64, linux-arm64, linux-amd64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build standalone executable
+        run: bash tests/package.sh ${{ matrix.platform }} "$RUNNER_TEMP/bundle"
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: ctxwire-${{ matrix.platform }}
+          path: ${{ runner.temp }}/bundle/
+          retention-days: 14
+          if-no-files-found: error
+      - name: Download by ID after artifact propagation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: |
+          archive="$RUNNER_TEMP/bundle.zip"
+          for delay in 0 2 4 8 16; do
+            sleep "$delay"
+            if gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$archive"; then
+              break
+            fi
+          done
+          unzip -q "$archive" -d "$RUNNER_TEMP/verify"
+      - name: Verify downloaded package
+        run: |
+          cd "$RUNNER_TEMP/verify"
+          sha256sum --check SHA256SUMS
+          file ctxwire
+          if [ "${{ matrix.platform }}" = linux-amd64 ]; then
+            chmod +x ctxwire
+            ./ctxwire -h
+            python3 "$GITHUB_WORKSPACE/tests/terminal.py" ./ctxwire
+          fi
+      - name: Prepare versioned release archive
+        if: github.event_name == 'push' && (github.ref_type == 'tag' || startsWith(github.ref, 'refs/heads/publish/v0.1.0/'))
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          version=v0.1.0
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="$GITHUB_REF_NAME"; fi
+          bash tests/archive.sh "$version" "$PLATFORM" "$RUNNER_TEMP/verify" "$RUNNER_TEMP/assets"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && (github.ref_type == 'tag' || startsWith(github.ref, 'refs/heads/publish/v0.1.0/'))
+        with:
+          name: archive-${{ matrix.platform }}
+          path: ${{ runner.temp }}/assets/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+  release:
+    # Bootstrap before the workflow exists on main requires an explicit
+    # publish request ref naming the entire already-tested PR head SHA.
+    if: >-
+      github.event_name == 'push' && github.event.created &&
+      (github.ref_type == 'tag' ||
+       (github.repository == '8DE4732A/ctxwire' &&
+        github.ref == format('refs/heads/publish/v0.1.0/{0}', github.sha)))
+    needs: [test, package]
+    runs-on: ubuntu-latest
+    concurrency: ctxwire-release
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: assets
+          merge-multiple: true
+      - name: Check release inputs and publish once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        working-directory: assets
+        run: |
+          set -euo pipefail
+          version=v0.1.0
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version="$GITHUB_REF_NAME"
+          else
+            # Do not bootstrap from a stale or untested branch.
+            test "$(gh api "repos/$GH_REPO/pulls?state=open&base=main&head=8DE4732A:feature/mvp" --jq '.[0].head.sha')" = "$GITHUB_SHA"
+            test "$(gh api "repos/$GH_REPO/actions/workflows/check.yml/runs?event=push&branch=feature%2Fmvp&head_sha=$GITHUB_SHA" --jq '.workflow_runs[0].conclusion')" = success
+          fi
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          files=()
+          for platform in darwin-arm64 darwin-amd64 linux-arm64 linux-amd64; do
+            file="ctxwire-$version-$platform.tar.gz"
+            tar -tzf "$file"
+            files+=("$file")
+          done
+          sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          if gh release view "$version" >/dev/null 2>&1; then
+            echo "Release already exists"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$version" -f sha="$GITHUB_SHA" --jq .object.sha
+          fi
+          test "$(gh api "repos/$GH_REPO/commits/$version" --jq .sha)" = "$GITHUB_SHA"
+          gh release create "$version" --verify-tag --title "ctxwire $version" \
+            --notes "Lossless POST request compression for trusted peers. Use matching builds, encrypted transport and private cache storage. See the included README for setup and limitations. macOS builds are not notarized." \
+            "${files[@]}" SHA256SUMS
+          gh release view "$version" --json url,isDraft,assets --jq '{url,isDraft,files:[.assets[].name]}'
