@@ -6,7 +6,7 @@ B verifies the reconstructed bytes and POSTs once to a fixed gateway.
 HTTP responses including SSE stream back immediately. No JSON rewriting,
 prompt trimming, model selection, KV cache or provider token savings.
 
-Supported POST paths are /v1/chat/completions, /v1/responses and /v1/messages.
+Any safe POST path can be forwarded to the configured gateway.
 Query strings and end-to-end headers pass through. Host, framing, hop headers
 and reserved Ctxwire-Token and Ctxwire-Result are handled by the proxy.
 No trailers, upgrades, WebSockets, redirects followed internally or GET APIs.
@@ -100,7 +100,31 @@ Changing the token or switching modes changes the cache namespace and can
 cause cold requests. Old chunks remain subject to expiry and eviction.
 The token does not encrypt traffic or protect a machine from its own users.
 
-### Gateway base URL
+### Different paths on one gateway
+
+Set the server target to the origin alone. Start one client on A.
+
+    # B
+    ./ctxwire -mode server -target http://gateway.example:9000 -cache "$HOME/.ctxwire"
+    # A
+    ./ctxwire -mode client -target http://localhost:8788
+
+Configure each application on A according to the suffix its SDK appends.
+
+| SDK appends | Application base URL | Gateway receives |
+|---|---|---|
+| `/v1/messages` | `http://127.0.0.1:8787/external/direct/claudecode` | `/external/direct/claudecode/v1/messages` |
+| `/responses` | `http://127.0.0.1:8787/external/codex/v1` | `/external/codex/v1/responses` |
+| `/chat/completions` | `http://127.0.0.1:8787/external/cline/v1` | `/external/cline/v1/chat/completions` |
+
+With an origin-only target the escaped POST path and raw query pass through
+unchanged. No protocol detection or version insertion occurs. Any trusted
+caller can now reach **all POST endpoints** on that gateway, so restrict
+gateway permissions and keep administrative endpoints separate. Custom
+paths appear as `custom` in statistics and dashboards to avoid exposing
+private segments. Both proxies must run this version or later.
+
+### Optional shared gateway prefix
 
 On B, set the server target to the fixed gateway base, omitting the endpoint.
 
@@ -111,7 +135,7 @@ A still sends `POST /v1/chat/completions`. B sends
 The same prefix applies to `/v1/responses` and `/v1/messages`.
 
 One trailing slash is optional. If the last decoded segment is exactly
-`v1` (case-sensitive), it supplies the route version once. Thus `/team`,
+`v1` (case-sensitive), it is removed from the configured prefix before appending the incoming path, even for non-versioned routes. Thus `/team`,
 `/team/`, `/team/v1` and `/team/v1/` produce the same upstream paths.
 Other segments, including internal `v1`, `V1` and `v10`, remain in place.
 A full endpoint URL would duplicate the endpoint. Safe escapes such as
@@ -134,7 +158,11 @@ Target URLs cannot include credentials,
 queries, fragments, dot segments, repeated slashes, encoded separators,
 backslashes, control characters or decoded percent, semicolon, question
 mark or hash characters. Client tunnel and observer targets remain root-only.
-Send the three client routes literally, without percent-encoded aliases.
+Incoming paths have the same safety restrictions as target paths and must
+use origin form starting with one slash. Use valid UTF-8 and URL escaping.
+The escaped path limit is 4096 bytes excluding the query. The first segment
+`_ctxwire` is reserved, including case and escaped variants. Only the exact
+local `GET /_ctxwire/stats` is available there. Only POST is forwarded.
 
 ## Two machines with frp STCP
 

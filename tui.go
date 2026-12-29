@@ -60,7 +60,7 @@ func poll(ctx context.Context, origin, role, token string) (snapshot, string) {
 		return snapshot{}, "invalid stats"
 	}
 	for _, r := range s.Recent {
-		if endpoint(r.Path) == "" {
+		if r.Path != "custom" && endpoint(r.Path) == "" {
 			return snapshot{}, "invalid path"
 		}
 		switch r.Mode {

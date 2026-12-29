@@ -14,9 +14,9 @@ import (
 func TestProviderFidelity(t *testing.T) {
 	padding := string(synthetic(7)[10 : 256<<10])
 	for _, tc := range []struct{ name, path, body, event string }{
-		{"DeepSeek", "/v1/chat/completions", `"messages":[{"role":"assistant","reasoning_content":"mock\\ntrace","tool_calls":[{"id":"fake","type":"function","function":{"name":"test","arguments":"{}"}}]}],"unknown":{"value":1.00}`, `{"choices":[{"delta":{"reasoning_content":"fake","tool_calls":[],"unknown":true}}]}`},
-		{"Anthropic", "/v1/messages", `"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"synthetic","signature":"fake=="}]}]`, `{"type":"content_block_delta","delta":{"type":"signature_delta","signature":"fake=="}}`},
-		{"Responses", "/v1/responses", `"input":[{"type":"reasoning","encrypted_content":"mock+/==","summary":[]}]`, `{"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"mock+/=="}}`},
+		{"DeepSeek", "/external/cline/v1/chat/completions", `"messages":[{"role":"assistant","reasoning_content":"mock\\ntrace","tool_calls":[{"id":"fake","type":"function","function":{"name":"test","arguments":"{}"}}]}],"unknown":{"value":1.00}`, `{"choices":[{"delta":{"reasoning_content":"fake","tool_calls":[],"unknown":true}}]}`},
+		{"Anthropic", "/external/direct/claudecode/v1/messages", `"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"synthetic","signature":"fake=="}]}]`, `{"type":"content_block_delta","delta":{"type":"signature_delta","signature":"fake=="}}`},
+		{"Responses", "/external/codex/v1/responses", `"input":[{"type":"reasoning","encrypted_content":"mock+/==","summary":[]}]`, `{"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"mock+/=="}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := []byte(`{ "stream":true, "synthetic":"` + padding + `", ` + tc.body + ` }`)

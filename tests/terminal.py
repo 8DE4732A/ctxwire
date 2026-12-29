@@ -23,7 +23,13 @@ release = threading.Event()
 
 class Gateway(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
-        if not self.path.startswith("/xxxxxxx/yyyyg/v1/messages?private="):
+        if self.path.startswith(("/external/", "/future/")):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(self.path.encode() + b"\n" + body)
+            return
+        if not self.path.startswith("/v1/messages?private="):
             self.send_error(404)
             return
         self.rfile.read(int(self.headers["Content-Length"]))
@@ -92,7 +98,7 @@ for setting in (None, "", secret):
     ) as gateway:
         threading.Thread(target=gateway.serve_forever, daemon=True).start()
         origin = "http://localhost:%d" % gateway.server_port
-        with terminal(*listen, "-mode", "server", "-cache", cache, "-target", origin + "/xxxxxxx/yyyyg/") as server:
+        with terminal(*listen, "-mode", "server", "-cache", cache, "-target", origin) as server:
             screen = server[2](b"Disk ")
             assert status in screen
             addr = address(screen)
@@ -101,6 +107,16 @@ for setting in (None, "", secret):
                 screen = client[2](b"Tunnel:")
                 assert status in screen
                 client_addr = address(screen)
+                for route in ("/external/direct/claudecode/v1/messages",
+                              "/external/codex/v1/responses",
+                              "/external/cline/v1/chat/completions",
+                              "/future/%6dixed%20path/%7Euser/"):
+                    uri = route + "?repeat=a+b&repeat=%2f&empty="
+                    conn = http.client.HTTPConnection(client_addr, timeout=5)
+                    body = b' { "opaque":true }\n'
+                    conn.request("POST", uri, body)
+                    assert conn.getresponse().read() == uri.encode() + b"\n" + body
+                    conn.close()
                 assert request(client_addr, "test").read() == b"last"
                 for _, fd, until in (client, server):
                     os.write(fd, b"r")

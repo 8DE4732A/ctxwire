@@ -59,13 +59,15 @@ func TestRouteCannotEscapePrefix(t *testing.T) {
 	var calls atomic.Int32
 	origin := serve(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
 	p := newProxy(origin+"/fixed", token, testCache(t, t.TempDir()))
-	for _, route := range []string{"http://other.example/v1/messages", "//other.example/v1/messages", "/v1%2Fmessages", "/v1/%6dessages", "/v1/../v1/messages", "/%2e%2e/v1/messages"} {
-		r := httptest.NewRequest("POST", route, bytes.NewReader(pack([]byte("abc"), nil)))
-		r.Header.Set(auth, token)
-		w := httptest.NewRecorder()
-		p.ServeHTTP(w, r)
-		if w.Code != 400 && w.Code != 404 {
-			t.Error(route, w.Code)
+	for _, p := range []*proxy{p, newProxy(origin, token, nil)} {
+		for _, route := range []string{"http://other.example/v1/messages", "//other.example/v1/messages", "/v1%2Fmessages", "/a%5Cb", "/a%252fb", "/a%00", "/a%1b", "/a//b", "/%5fctxwire/stats", "/_CTXWIRE/stats/", "/_ctxwire/%73tats", "/a%0d%0a", "/v1/../v1/messages", "/%2e%2e/v1/messages"} {
+			r := httptest.NewRequest("POST", route, bytes.NewReader(pack([]byte("abc"), nil)))
+			r.Header.Set(auth, token)
+			w := httptest.NewRecorder()
+			p.ServeHTTP(w, r)
+			if w.Code != 400 && w.Code != 404 {
+				t.Error(route, w.Code)
+			}
 		}
 	}
 	if calls.Load() != 0 {

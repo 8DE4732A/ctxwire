@@ -65,6 +65,20 @@ type proxy struct {
 	known   map[string]bool
 }
 
+func safePath(u *url.URL) error {
+	raw := u.EscapedPath()
+	lower := strings.ToLower(raw)
+	if strings.Contains(lower, "%2f") || strings.Contains(raw, "//") || strings.ContainsAny(u.Path, "\\%?#;") || !utf8.ValidString(u.Path) || strings.IndexFunc(u.Path, unicode.IsControl) >= 0 {
+		return errors.New("unsafe or ambiguous gateway path")
+	}
+	for _, part := range strings.Split(u.Path, "/") {
+		if part == "." || part == ".." {
+			return errors.New("remove dot segments from the gateway path")
+		}
+	}
+	return nil
+}
+
 // parseTarget keeps Path and RawPath aligned without resolving relative URLs.
 func parseTarget(target string, server bool) (*url.URL, error) {
 	u, err := url.Parse(target)
@@ -90,21 +104,15 @@ func parseTarget(target string, server bool) (*url.URL, error) {
 		}
 	}
 	raw := u.EscapedPath()
-	lower := strings.ToLower(raw)
 	if !server && raw != "" && raw != "/" {
 		return nil, errors.New("client tunnel must use a root URL such as http://localhost:8788")
 	}
-	if strings.Contains(lower, "%2f") || strings.Contains(raw, "//") || strings.ContainsAny(u.Path, "\\%?#;") || !utf8.ValidString(u.Path) || strings.IndexFunc(u.Path, unicode.IsControl) >= 0 {
-		return nil, errors.New("unsafe or ambiguous gateway path")
-	}
-	for _, part := range strings.Split(u.Path, "/") {
-		if part == "." || part == ".." {
-			return nil, errors.New("remove dot segments from the gateway path")
-		}
+	if err := safePath(u); err != nil {
+		return nil, err
 	}
 	u.Path = strings.TrimSuffix(u.Path, "/")
 	raw = strings.TrimSuffix(raw, "/")
-	// All supported routes supply /v1. Consume only a final version segment.
+	// Keep legacy base normalization independent of the incoming route.
 	if strings.HasSuffix(u.Path, "/v1") {
 		u.Path = strings.TrimSuffix(u.Path, "/v1")
 		raw = raw[:strings.LastIndexByte(raw, '/')]
@@ -147,10 +155,10 @@ var transport = &http.Transport{
 }
 
 func (p *proxy) send(r *http.Request, h http.Header, b []byte) (*http.Response, error) {
-	// Only append an allowlisted literal route to the fixed target.
+	// Append both path forms to the fixed origin without resolving a reference.
 	u := *p.target
 	u.Path += r.URL.Path
-	u.RawPath += r.URL.Path
+	u.RawPath += r.URL.EscapedPath()
 	req, err := http.NewRequestWithContext(r.Context(), "POST", u.String(), bytes.NewReader(b))
 	if err != nil {
 		return nil, err
@@ -180,18 +188,24 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(401)
 		return
 	}
-	if r.URL.Path == statsPath {
-		p.stats(w, r)
-		return
-	}
-	if r.Method != "POST" || r.URL.IsAbs() || r.URL.User != nil || r.URL.Opaque != "" {
+	u := r.URL
+	raw, _, _ := strings.Cut(r.RequestURI, "?")
+	if u.IsAbs() || u.Host != "" || u.User != nil || u.Opaque != "" || !strings.HasPrefix(raw, "/") || len(raw) > 4096 || raw != u.EscapedPath() || safePath(u) != nil {
 		w.WriteHeader(400)
 		return
 	}
-	path := endpoint(r.URL.Path)
-	if path == "" || r.URL.EscapedPath() != path {
-		w.WriteHeader(404)
+	if raw == statsPath {
+		p.stats(w, r)
 		return
+	}
+	first, _, _ := strings.Cut(strings.TrimPrefix(u.Path, "/"), "/")
+	if r.Method != "POST" || strings.EqualFold(first, "_ctxwire") {
+		w.WriteHeader(400)
+		return
+	}
+	path := endpoint(u.Path)
+	if path == "" {
+		path = "custom"
 	}
 	select {
 	case p.slots <- struct{}{}:
