@@ -48,8 +48,7 @@ To build from source, use Go 1.26.2 or compatible newer Go.
 
 For a trusted local setup, leave `CTXWIRE_TOKEN` unset or empty on both
 machines and run the commands below. All listeners require numeric loopback
-addresses. With **token off**, the client also requires a numeric loopback
-tunnel target. Any local process with access to the listener can inspect
+addresses. With **token off**, only use a trusted tunnel. Any local process with access to the listener can inspect
 statistics or submit requests. Trust local users on both machines and
 restrict access to forwarded ports. Between machines use a private,
 authenticated, encrypted tunnel such as the SSH forward below.
@@ -118,7 +117,20 @@ Other segments, including internal `v1`, `V1` and `v10`, remain in place.
 A full endpoint URL would duplicate the endpoint. Safe escapes such as
 `/team%20one` are preserved.
 
-Use HTTPS or numeric loopback HTTP. Target URLs cannot include credentials,
+Both client and server accept fixed HTTP or HTTPS targets with localhost,
+LAN addresses, public IPs or DNS names. No extra flag is required.
+
+    ./ctxwire -mode server -target http://gateway.example:9000/team -cache "$HOME/.ctxwire"
+    ./ctxwire -mode client -target http://localhost:8788
+
+**HTTP is plaintext.** The startup warning is informational. Anyone on an
+unprotected hop can read or change prompts, responses, API keys and tunnel
+tokens. Prefer HTTPS or an authenticated encrypted tunnel. SSH from A to B
+does not protect a separate HTTP connection from B to the gateway. Keep
+that hop local or protect it separately. The listener still binds only to
+numeric loopback addresses. Redirects are never followed by ctxwire.
+
+Target URLs cannot include credentials,
 queries, fragments, dot segments, repeated slashes, encoded separators,
 backslashes, control characters or decoded percent, semicolon, question
 mark or hash characters. Client tunnel and observer targets remain root-only.

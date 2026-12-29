@@ -91,7 +91,7 @@ for setting in (None, "", secret):
         ("127.0.0.1", 0), Gateway
     ) as gateway:
         threading.Thread(target=gateway.serve_forever, daemon=True).start()
-        origin = "http://127.0.0.1:%d" % gateway.server_port
+        origin = "http://localhost:%d" % gateway.server_port
         with terminal(*listen, "-mode", "server", "-cache", cache, "-target", origin + "/xxxxxxx/yyyyg/") as server:
             screen = server[2](b"Disk ")
             assert status in screen
@@ -130,6 +130,7 @@ for setting in (None, "", secret):
     with subprocess.Popen([binary, *listen], stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as daemon:
         assert select.select([daemon.stderr], [], [], 5)[0]
+        assert b"HTTP is plaintext" in daemon.stderr.readline()
         line = daemon.stderr.readline()
         assert status in line and b"listening on" in line and secret.encode() not in line
         daemon.terminate()
@@ -142,7 +143,7 @@ for mode in ("client", "server", "tui"):
         assert result.returncode and b"CTXWIRE_TOKEN" in result.stderr
         assert invalid.encode() not in result.stderr
 for args in (["-listen", "0.0.0.0:0"], ["-listen", "localhost:0"],
-             ["-target", "https://example.com"], ["-mode", "tui", "-target", "http://example.com"]):
+             ["-mode", "tui", "-target", "http://example.com"]):
     result = subprocess.run([binary, *args], capture_output=True, timeout=5,
                             env=dict(os.environ, CTXWIRE_TOKEN=""))
     assert result.returncode and b"loopback" in result.stderr
@@ -151,3 +152,25 @@ for arg in ("-tui=true", "-tui=invalid"):
                             capture_output=True, timeout=5)
     assert result.returncode != 0 and b"tui" in result.stderr
 print("Terminal, stream drain, detach, signals and headless checks passed")
+
+# Startup validation only. No network requests to the example targets.
+with tempfile.TemporaryDirectory() as cache:
+    for mode in ("client", "server"):
+        args = [binary, *listen, "-mode", mode, "-cache", cache, "-target"]
+        for url in ("http://localhost:9000", "http://192.168.1.2", "http://[fd00::1]",
+                    "http://gateway.example", "http://203.0.113.10", "https://example.com"):
+            if mode == "server":
+                url += "/team/v1/"
+            with subprocess.Popen([*args, url], env=dict(os.environ, CTXWIRE_TOKEN=""),
+                                  stdin=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+                try:
+                    assert select.select([proc.stderr], [], [], 5)[0]
+                    if url.startswith("http:"):
+                        assert b"HTTP is plaintext" in proc.stderr.readline()
+                    assert b"listening on" in proc.stderr.readline()
+                finally:
+                    proc.terminate()
+        for url in ("http://private@host", "http://host/?private", "http://host/#private"):
+            result = subprocess.run([*args, url], capture_output=True, timeout=5)
+            assert result.returncode and b"invalid -target" in result.stderr
+            assert b"private" not in result.stderr

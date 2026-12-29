@@ -41,7 +41,7 @@ func TestGatewayPrefix(t *testing.T) {
 }
 
 func TestInvalidTargets(t *testing.T) {
-	for _, s := range []string{"https://user:pass@host/path", "http://example.com/base", "ftp://example.com", "//host", "https:///base"} {
+	for _, s := range []string{"https://user:pass@host/path", "http://example.com:65536/base", "http://example.com:/", "ftp://example.com", "//host", "https:///base"} {
 		if _, e := parseTarget(s, true); e == nil {
 			t.Error(s)
 		}

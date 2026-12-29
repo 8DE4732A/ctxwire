@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"flag"
 	"io"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -66,23 +68,38 @@ type proxy struct {
 // parseTarget keeps Path and RawPath aligned without resolving relative URLs.
 func parseTarget(target string, server bool) (*url.URL, error) {
 	u, err := url.Parse(target)
-	if err != nil || u.Hostname() == "" || u.User != nil || strings.ContainsAny(target, "?#") || u.Opaque != "" {
-		return nil, invalid
+	if err != nil || u.Hostname() == "" || u.Opaque != "" {
+		return nil, errors.New("expected an absolute URL such as http://gateway.example:9000")
 	}
-	if u.Scheme != "https" && (u.Scheme != "http" || !net.ParseIP(u.Hostname()).IsLoopback()) {
-		return nil, invalid
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return nil, errors.New("scheme must be http or https")
+	}
+	if u.User != nil {
+		return nil, errors.New("remove credentials from the URL")
+	}
+	if strings.ContainsAny(target, "?#") {
+		return nil, errors.New("remove the query or fragment from the URL")
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return nil, errors.New("missing port after colon")
+	}
+	if u.Port() != "" {
+		port, e := strconv.ParseUint(u.Port(), 10, 16)
+		if e != nil || port == 0 {
+			return nil, errors.New("port must be 1 through 65535")
+		}
 	}
 	raw := u.EscapedPath()
 	lower := strings.ToLower(raw)
 	if !server && raw != "" && raw != "/" {
-		return nil, invalid
+		return nil, errors.New("client tunnel must use a root URL such as http://localhost:8788")
 	}
 	if strings.Contains(lower, "%2f") || strings.Contains(raw, "//") || strings.ContainsAny(u.Path, "\\%?#;") || !utf8.ValidString(u.Path) || strings.IndexFunc(u.Path, unicode.IsControl) >= 0 {
-		return nil, invalid
+		return nil, errors.New("unsafe or ambiguous gateway path")
 	}
 	for _, part := range strings.Split(u.Path, "/") {
 		if part == "." || part == ".." {
-			return nil, invalid
+			return nil, errors.New("remove dot segments from the gateway path")
 		}
 	}
 	u.Path = strings.TrimSuffix(u.Path, "/")
@@ -99,10 +116,7 @@ func parseTarget(target string, server bool) (*url.URL, error) {
 func newProxy(target, token string, disk *cache) *proxy {
 	u, err := parseTarget(target, disk != nil)
 	if err != nil {
-		log.Fatal("invalid -target: use HTTPS or numeric loopback HTTP, with a safe optional path prefix only in server mode and no credentials, query or fragment")
-	}
-	if disk == nil && token == "" && !net.ParseIP(u.Hostname()).IsLoopback() {
-		log.Fatal("without CTXWIRE_TOKEN the client requires a numeric loopback tunnel target")
+		log.Fatal("invalid -target: ", err)
 	}
 	return &proxy{metrics: metrics{start: time.Now()}, target: u, token: token, disk: disk, slots: make(chan struct{}, 4), known: make(map[string]bool)}
 }
@@ -287,7 +301,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func main() {
 	mode := flag.String("mode", "client", "client, server or tui")
 	listen := flag.String("listen", "", "numeric loopback address and port")
-	target := flag.String("target", "", "server gateway base URL (optional prefix or trailing /v1), otherwise root tunnel or TUI origin")
+	target := flag.String("target", "", "HTTP or HTTPS gateway base (server only, optional prefix) or root tunnel URL, e.g. http://localhost:8788. HTTP is plaintext")
 	dir := flag.String("cache", "", "server private plaintext disk directory (required)")
 	clientStats := flag.String("client-stats", "", "optional loopback client origin for tui")
 	show := flag.Bool("tui", interactiveTerminal(), "show local client/server dashboard (automatic on foreground terminals, -tui=false for logs)")
@@ -346,6 +360,9 @@ func main() {
 		log.Fatal("loopback listen address required")
 	}
 	p := newProxy(*target, token, disk)
+	if p.target.Scheme == "http" {
+		log.Print("WARNING: HTTP is plaintext. Protect prompts, API keys and tokens with HTTPS or an authenticated encrypted tunnel.")
+	}
 	s := http.Server{Addr: *listen, Handler: p, ReadTimeout: 5 * time.Minute, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 65536, ErrorLog: log.New(io.Discard, "", 0)}
 	if err := runProxy(&s, p, *mode, *show); err != nil {
 		log.Fatal(err)
